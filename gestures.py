@@ -132,19 +132,28 @@ class HandState:
 class HandSlots:
     """Gives each physical hand a stable slot id (0 or 1).
 
-    MediaPipe's output order is NOT stable: if one hand is missed for a frame, the
-    other hand gets renumbered. Instead we match each detection to the slot whose
-    last palm position is nearest, and keep an empty slot reserved for a few frames
-    so a brief dropout does not hand the slot to the other hand.
+    MediaPipe's output order is NOT stable, and a hand can vanish for a few frames. Each detection is
+    matched to the slot whose PREDICTED position (last position + velocity) is nearest. Prediction is
+    what keeps identities straight when two hands cross: at the crossing point they overlap, but their
+    velocities still tell them apart on the next frame. An empty slot is reserved for `grace` frames so
+    a brief dropout does not hand it to the other hand.
     """
 
-    def __init__(self, max_jump=0.35, grace=8, n=2):
-        self.max_jump, self.grace, self.n = max_jump, grace, n
-        self.slots = {}   # slot id -> {"pos": (x, y), "missed": int}
+    MAX_SPEED = 0.12     # clamp on estimated per-frame velocity (frame heights) to ignore glitches
+
+    def __init__(self, max_jump=0.35, grace=8, n=2, predict=True):
+        self.max_jump, self.grace, self.n, self.predict = max_jump, grace, n, predict
+        self.slots = {}   # slot id -> {"pos": (x, y), "vel": (vx, vy), "missed": int}
+
+    def _expected(self, s):
+        if not self.predict:
+            return s["pos"]
+        k = s["missed"] + 1
+        return (s["pos"][0] + s["vel"][0] * k, s["pos"][1] + s["vel"][1] * k)
 
     def assign(self, centers):
         """centers: palm centers of this frame's detections. Returns {slot: detection index}."""
-        pairs = sorted((dist(c, s["pos"]), di, sid)
+        pairs = sorted((dist(c, self._expected(s)), di, sid)
                        for di, c in enumerate(centers) for sid, s in self.slots.items())
         out, used_d = {}, set()
         for d, di, sid in pairs:
@@ -168,5 +177,12 @@ class HandSlots:
                 if self.slots[sid]["missed"] > self.grace:
                     del self.slots[sid]
         for sid, di in out.items():
-            self.slots[sid] = {"pos": centers[di], "missed": 0}
+            c, old = centers[di], self.slots.get(sid)
+            vel = (0.0, 0.0)
+            if old:
+                gap = old["missed"] + 1
+                raw = ((c[0] - old["pos"][0]) / gap, (c[1] - old["pos"][1]) / gap)
+                vel = tuple(max(-self.MAX_SPEED, min(self.MAX_SPEED, 0.5 * o + 0.5 * r))
+                            for o, r in zip(old["vel"], raw))     # light smoothing
+            self.slots[sid] = {"pos": c, "vel": vel, "missed": 0}
         return out
